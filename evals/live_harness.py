@@ -226,7 +226,7 @@ def _cognito_client_id(cognito, runtime_prefix: str) -> str:
 def supervisor_token(dep: Deployment) -> str:
     """Bearer token for the supervisor's JWT authorizer.
 
-    ``EVAL_BEARER_TOKEN`` (an ID token obtained elsewhere, e.g. a Midway /
+    ``EVAL_BEARER_TOKEN`` (an ID token obtained elsewhere, e.g. an SSO /
     federated portal sign-in) takes precedence over Cognito password auth,
     which only works for pools/clients that allow USER_PASSWORD_AUTH.
     """
