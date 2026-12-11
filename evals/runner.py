@@ -166,6 +166,7 @@ def _run_live(scenarios, suite, args, ev, writer, hierarchy) -> None:
         if not run.error:
             logger.info("  waiting for span ingestion (up to %ss)…", args.max_wait)
             spans = live_harness.collect_session_spans(dep, run, max_wait=args.max_wait, agent=entry)
+            spans = live_harness.collect_participant_content(dep, run, spans, entry, agents)
         summary = telemetry.summarize(spans)
         raw_services = live_harness.child_services_in_traces(dep, summary.trace_ids, run)
         child_seen = live_harness.normalize_child_services(raw_services, child_names)

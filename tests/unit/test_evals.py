@@ -533,3 +533,59 @@ def test_supervisor_token_prefers_bearer_env(monkeypatch):
     monkeypatch.delenv("COGNITO_USERNAME", raising=False)
     with pytest.raises(RuntimeError, match="COGNITO_USERNAME"):
         live_harness.supervisor_token(_dep())
+
+
+class FakeCollector:
+    def __init__(self, batches):
+        self.batches, self.calls = batches, 0
+
+    def collect(self, **kw):
+        b = self.batches[min(self.calls, len(self.batches) - 1)]
+        self.calls += 1
+        return b
+
+
+def _live_run():
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    return live_harness.LiveRun(session_id="s1", started_at=now, finished_at=now)
+
+
+def test_collect_waits_past_content_only_batch_until_stable():
+    content_only = [_content()]
+    full = _session("cost-operations-agent")
+    col = FakeCollector([content_only, full, full])
+    docs = live_harness.collect_session_spans(_dep(), _live_run(), max_wait=600, poll=1,
+                                              agent="finops-agent", collector=col, sleep=lambda s: None)
+    assert docs == full and col.calls == 3
+
+
+def test_collect_returns_partial_at_deadline():
+    col = FakeCollector([[_content()]])
+    docs = live_harness.collect_session_spans(_dep(), _live_run(), max_wait=0, poll=1,
+                                              collector=col, sleep=lambda s: None)
+    assert docs == [_content()] and col.calls == 1
+
+
+def test_agents_in_services_uses_runtime_token():
+    services = ["cloudops_full_finops_agent_runtime.ep", "cloudops_full_cost_operations_agent_runtime.ep"]
+    assert live_harness.agents_in_services(services, ["finops-agent", "cost-operations-agent", "pricing-agent"]) == [
+        "finops-agent", "cost-operations-agent"]
+
+
+def test_collect_participant_content_merges_child_records_only():
+    dep = live_harness.Deployment(**{**_dep().__dict__, "child_runtime_ids": {"finops-agent": "fin-1", "cost-operations-agent": "co-1"},
+                                     "child_endpoints": {"finops-agent": "fin_ep", "cost-operations-agent": "co_ep"}})
+    docs = [_span("1", "invoke_agent", service="p_finops_agent_runtime.ep"),
+            _span("2", "invoke_agent", service="p_cost_operations_agent_runtime.ep"), _content("t1")]
+    child_record = {"traceId": "t1", "spanId": "2", "body": {"input": {"messages": []}}}
+    groups = []
+
+    def factory(log_group):
+        groups.append(log_group)
+        return FakeCollector([[docs[1], child_record, docs[2]]])
+
+    out = live_harness.collect_participant_content(dep, _live_run(), docs, "finops-agent",
+                                                   ["finops-agent", "cost-operations-agent"], collector_factory=factory)
+    assert groups == ["/aws/bedrock-agentcore/runtimes/co-1-co_ep"]
+    assert out == docs + [child_record]

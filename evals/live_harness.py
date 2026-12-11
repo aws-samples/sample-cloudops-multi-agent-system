@@ -380,21 +380,95 @@ def _response_text(raw: str) -> str:
 
 
 def collect_session_spans(dep: Deployment, run: LiveRun, max_wait: int = 600, poll: int = 30,
-                          agent: str = "supervisor") -> list[dict]:
-    """Session spans + content records for ``agent`` (aws/spans + its runtime log group)."""
-    from bedrock_agentcore.evaluation import CloudWatchAgentSpanCollector
+                          agent: str = "supervisor", collector=None, sleep=time.sleep) -> list[dict]:
+    """Session spans + content records for ``agent`` (aws/spans + its runtime log group).
 
-    collector = CloudWatchAgentSpanCollector(
-        log_group_name=dep.log_group_for(agent),
-        region=dep.region,
-        max_wait_seconds=max_wait,
-        poll_interval_seconds=poll,
-    )
-    return collector.collect(
-        session_id=run.session_id,
-        start_time=run.started_at - timedelta(minutes=1),
-        end_time=run.finished_at,
-    )
+    Runtime-log content records and ``aws/spans`` ingest independently, so the
+    SDK collector can return as soon as *either* has data. Keep polling until
+    an agent span is present and the item count is stable between two polls,
+    or ``max_wait`` elapses (then return whatever exists; coverage checks
+    report what is missing).
+    """
+    if collector is None:
+        from bedrock_agentcore.evaluation import CloudWatchAgentSpanCollector
+
+        collector = CloudWatchAgentSpanCollector(
+            log_group_name=dep.log_group_for(agent),
+            region=dep.region,
+            max_wait_seconds=poll,
+            poll_interval_seconds=min(poll, 10),
+        )
+    deadline = time.monotonic() + max_wait
+    previous = -1
+    docs: list[dict] = []
+    while True:
+        docs = collector.collect(
+            session_id=run.session_id,
+            start_time=run.started_at - timedelta(minutes=1),
+            end_time=datetime.now(timezone.utc),
+        ) or []
+        has_agent_span = any(
+            (d.get("attributes") or {}).get("gen_ai.operation.name") == "invoke_agent" for d in docs
+        )
+        if has_agent_span and len(docs) == previous:
+            return docs
+        previous = len(docs)
+        if time.monotonic() >= deadline:
+            return docs
+        sleep(poll)
+
+
+def agents_in_services(services: list[str], agent_names: list[str]) -> list[str]:
+    """Hierarchy agents whose runtime emitted spans, from raw service.name values.
+
+    Matches the full runtime-name token (``_<agent>_runtime``) so that e.g.
+    ``ops-excellence-agent`` is not confused with an agent whose name it
+    contains.
+    """
+    found = []
+    for name in agent_names:
+        token = f"_{name.replace('-', '_')}_runtime"
+        if any(token in s.lower().replace("-", "_") or s == name for s in services):
+            found.append(name)
+    return found
+
+
+def collect_participant_content(dep: Deployment, run: LiveRun, docs: list[dict], entry: str,
+                                agent_names: list[str], collector_factory=None) -> list[dict]:
+    """Add content records from every other runtime that emitted spans in the session.
+
+    The Evaluate API rejects a session (``LogEventMissingException``) when a
+    span has no matching content record, and each runtime writes its records
+    to its own log group. Spans already come from ``aws/spans``; only
+    content records (``body``) are taken from the extra log groups.
+    """
+    services = sorted({((d.get("resource") or {}).get("attributes") or {}).get("service.name", "")
+                       for d in docs if "spanId" in d and "body" not in d} - {""})
+    others = [a for a in agents_in_services(services, agent_names)
+              if a != entry and a in dep.child_runtime_ids]
+    if not others:
+        return docs
+    if collector_factory is None:
+        from bedrock_agentcore.evaluation import CloudWatchAgentSpanCollector
+
+        def collector_factory(log_group):
+            return CloudWatchAgentSpanCollector(log_group_name=log_group, region=dep.region,
+                                                max_wait_seconds=60, poll_interval_seconds=10)
+    seen = {json.dumps(d, sort_keys=True, default=str) for d in docs}
+    merged = list(docs)
+    for agent in others:
+        extra = collector_factory(dep.log_group_for(agent)).collect(
+            session_id=run.session_id,
+            start_time=run.started_at - timedelta(minutes=1),
+            end_time=datetime.now(timezone.utc),
+        ) or []
+        for d in extra:
+            key = json.dumps(d, sort_keys=True, default=str)
+            if "body" in d and key not in seen:
+                seen.add(key)
+                merged.append(d)
+    logger.info("  added content records from %s (%d → %d items)", ", ".join(others), len(docs), len(merged))
+    return merged
 
 
 def _insights(logs, log_group: str, query: str, start: datetime, end: datetime, wait: int = 60) -> list[dict]:
