@@ -44,6 +44,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--region", default=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1")
     p.add_argument("--out-dir", type=Path, help="Results root (default: evals/results)")
     p.add_argument("--max-wait", type=int, default=600, help="Live mode: seconds to wait for span ingestion")
+    p.add_argument("--runtime-prefix", default=os.environ.get("EVAL_RUNTIME_PREFIX"),
+                   help="Live mode: locate the stack via AgentCore APIs by runtime name prefix "
+                        "(e.g. cloudops_full) instead of Terraform outputs")
     p.add_argument("--dry-run", action="store_true", help="Validate the suite and print the plan; no AWS calls")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args(argv)
@@ -127,7 +130,12 @@ def _run_fixture(scenarios, suite, args, ev, writer, child_names) -> None:
 def _run_live(scenarios, suite, args, ev, writer, child_names) -> None:
     from evals import live_harness
 
-    dep = live_harness.discover_deployment()
+    if args.runtime_prefix:
+        dep = live_harness.discover_deployment_from_agentcore(args.runtime_prefix, args.region, child_names)
+    else:
+        dep = live_harness.discover_deployment()
+    logger.info("Live target: supervisor %s (endpoint %s), %d child runtime(s)",
+                dep.supervisor_runtime_id, dep.supervisor_endpoint, len(dep.child_runtime_ids))
     token = live_harness.cognito_token(dep)
     for sc in scenarios:
         logger.info("[live] %s", sc.id)

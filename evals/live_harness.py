@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from evals.scenarios import Scenario
 
@@ -106,6 +106,89 @@ def discover_deployment() -> Deployment:
         cognito_client_id=_tf_output("cognito_app_client_id"),
         child_runtime_ids=_tf_output("agent_runtime_ids", as_json=True) or {},
         child_endpoints=_tf_output("agent_endpoint_names", as_json=True) or {},
+    )
+
+
+def _supervisor_url(region: str, runtime_arn: str, endpoint: str) -> str:
+    return (
+        f"https://bedrock-agentcore.{region}.amazonaws.com/runtimes/"
+        f"{quote(runtime_arn, safe='')}/invocations?qualifier={endpoint}"
+    )
+
+
+def _named_endpoint(ac, runtime_id: str) -> str:
+    """Prefer the stack's named endpoint over the implicit DEFAULT one."""
+    eps = ac.list_agent_runtime_endpoints(agentRuntimeId=runtime_id).get("runtimeEndpoints", [])
+    names = [e["name"] for e in eps if e.get("status") == "READY"]
+    named = [n for n in names if n != "DEFAULT"]
+    return (named or names or ["DEFAULT"])[0]
+
+
+def discover_deployment_from_agentcore(
+    runtime_prefix: str,
+    region: str,
+    child_names: list[str],
+    *,
+    ac=None,
+    cognito=None,
+) -> Deployment:
+    """Locate a deployed stack through the AgentCore and Cognito APIs.
+
+    For stacks whose Terraform state you cannot (or should not) read, e.g. a
+    shared demo deployment. Relies on the deploy scripts' naming convention:
+    supervisor ``{prefix}_runtime``, children ``{prefix}_{agent_name}_runtime``
+    (hyphens → underscores), Cognito pool ``{prefix with hyphens}-user-pool``.
+    ``EVAL_COGNITO_CLIENT_ID`` overrides the client lookup.
+    """
+    import boto3
+
+    _load_env_file(REPO_ROOT / "scripts" / ".env")
+    ac = ac or boto3.client("bedrock-agentcore-control", region_name=region)
+    by_name: dict[str, dict] = {}
+    token = None
+    while True:
+        resp = ac.list_agent_runtimes(**({"nextToken": token} if token else {}))
+        for r in resp.get("agentRuntimes", []):
+            by_name[r["agentRuntimeName"]] = r
+        token = resp.get("nextToken")
+        if not token:
+            break
+
+    sup = by_name.get(f"{runtime_prefix}_runtime")
+    if not sup:
+        raise RuntimeError(f"No supervisor runtime named '{runtime_prefix}_runtime' in {region}")
+    sup_endpoint = _named_endpoint(ac, sup["agentRuntimeId"])
+
+    child_ids: dict[str, str] = {}
+    child_eps: dict[str, str] = {}
+    for name in child_names:
+        r = by_name.get(f"{runtime_prefix}_{name.replace('-', '_')}_runtime")
+        if r:
+            child_ids[name] = r["agentRuntimeId"]
+            child_eps[name] = _named_endpoint(ac, r["agentRuntimeId"])
+        else:
+            logger.warning("Child runtime for '%s' not found under prefix '%s'", name, runtime_prefix)
+
+    client_id = os.environ.get("EVAL_COGNITO_CLIENT_ID", "")
+    if not client_id:
+        cognito = cognito or boto3.client("cognito-idp", region_name=region)
+        pool_name = f"{runtime_prefix.replace('_', '-')}-user-pool"
+        pools = [p for p in cognito.list_user_pools(MaxResults=60).get("UserPools", []) if p["Name"] == pool_name]
+        if len(pools) != 1:
+            raise RuntimeError(f"Expected one Cognito pool named '{pool_name}', found {len(pools)}; set EVAL_COGNITO_CLIENT_ID")
+        clients = cognito.list_user_pool_clients(UserPoolId=pools[0]["Id"], MaxResults=60).get("UserPoolClients", [])
+        if len(clients) != 1:
+            raise RuntimeError(f"Expected one app client in '{pool_name}', found {len(clients)}; set EVAL_COGNITO_CLIENT_ID")
+        client_id = clients[0]["ClientId"]
+
+    return Deployment(
+        region=region,
+        supervisor_url=_supervisor_url(region, sup["agentRuntimeArn"], sup_endpoint),
+        supervisor_runtime_id=sup["agentRuntimeId"],
+        supervisor_endpoint=sup_endpoint,
+        cognito_client_id=client_id,
+        child_runtime_ids=child_ids,
+        child_endpoints=child_eps,
     )
 
 
@@ -267,8 +350,11 @@ def child_services_in_traces(dep: Deployment, trace_ids: list[str], run: LiveRun
 def normalize_child_services(services: list[str], child_names: list[str]) -> list[str]:
     """Map raw service.name values (which may carry runtime/endpoint suffixes)
     back to hierarchy agent names."""
-    found = []
-    for name in child_names:
-        if any(svc == name or svc.startswith(f"{name}.") or name in svc for svc in services):
-            found.append(name)
-    return found
+    def norm(s: str) -> str:
+        return s.lower().replace("-", "_")
+
+    # Runtimes without OTEL_SERVICE_NAME report the runtime name
+    # (e.g. "cloudops_full_finops_agent_runtime.<endpoint>"), so compare
+    # with hyphens and underscores normalised.
+    normalized = [norm(s) for s in services]
+    return [name for name in child_names if any(norm(name) in s for s in normalized)]

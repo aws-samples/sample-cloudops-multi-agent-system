@@ -364,3 +364,85 @@ def test_summary_marks_non_scored_statuses():
                         [agentcore.EvalRecord("E", None, "TELEMETRY_MISSING").as_dict()])
     ])
     assert "TELEMETRY_MISSING" in out and "no spans" in out
+
+
+# ---------------------------------------------------------------------------
+# Live harness: stack discovery without Terraform, child-service matching
+# ---------------------------------------------------------------------------
+
+from evals import live_harness  # noqa: E402
+
+
+class FakeAC:
+    def __init__(self, runtimes, endpoints):
+        self.runtimes, self.endpoints = runtimes, endpoints
+
+    def list_agent_runtimes(self, **kw):
+        if "nextToken" not in kw:
+            return {"agentRuntimes": self.runtimes[:1], "nextToken": "p2"}
+        return {"agentRuntimes": self.runtimes[1:]}
+
+    def list_agent_runtime_endpoints(self, agentRuntimeId):
+        return {"runtimeEndpoints": self.endpoints[agentRuntimeId]}
+
+
+class FakeCognito:
+    def __init__(self, pools, clients):
+        self.pools, self.clients = pools, clients
+
+    def list_user_pools(self, MaxResults):
+        return {"UserPools": self.pools}
+
+    def list_user_pool_clients(self, UserPoolId, MaxResults):
+        return {"UserPoolClients": self.clients.get(UserPoolId, [])}
+
+
+def _rt(name, rid):
+    return {"agentRuntimeName": name, "agentRuntimeId": rid,
+            "agentRuntimeArn": f"arn:aws:bedrock-agentcore:us-east-1:111111111111:runtime/{rid}"}
+
+
+def test_discover_deployment_from_agentcore(monkeypatch):
+    monkeypatch.delenv("EVAL_COGNITO_CLIENT_ID", raising=False)
+    ac = FakeAC(
+        [_rt("cloudops_full_runtime", "sup-1"), _rt("cloudops_full_finops_agent_runtime", "fin-1"),
+         _rt("other_runtime", "x-1")],
+        {
+            "sup-1": [{"name": "DEFAULT", "status": "READY"}, {"name": "cloudops_full_endpoint", "status": "READY"}],
+            "fin-1": [{"name": "DEFAULT", "status": "READY"}, {"name": "cloudops_full_finops_agent_endpoint", "status": "READY"}],
+        },
+    )
+    cog = FakeCognito([{"Name": "cloudops-full-user-pool", "Id": "pool-1"}, {"Name": "other", "Id": "p2"}],
+                      {"pool-1": [{"ClientId": "client-1"}]})
+    dep = live_harness.discover_deployment_from_agentcore(
+        "cloudops_full", "us-east-1", ["finops-agent", "governance-agent"], ac=ac, cognito=cog)
+    assert dep.supervisor_runtime_id == "sup-1" and dep.supervisor_endpoint == "cloudops_full_endpoint"
+    assert dep.supervisor_url == (
+        "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/"
+        "arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A111111111111%3Aruntime%2Fsup-1"
+        "/invocations?qualifier=cloudops_full_endpoint")
+    assert dep.child_runtime_ids == {"finops-agent": "fin-1"}  # missing child tolerated
+    assert dep.child_log_groups() == {
+        "finops-agent": "/aws/bedrock-agentcore/runtimes/fin-1-cloudops_full_finops_agent_endpoint"}
+    assert dep.cognito_client_id == "client-1"
+
+
+def test_discover_deployment_requires_supervisor():
+    with pytest.raises(RuntimeError, match="cloudops_full_runtime"):
+        live_harness.discover_deployment_from_agentcore(
+            "cloudops_full", "us-east-1", [], ac=FakeAC([_rt("x_runtime", "x")], {}), cognito=FakeCognito([], {}))
+
+
+def test_discover_deployment_cognito_override(monkeypatch):
+    monkeypatch.setenv("EVAL_COGNITO_CLIENT_ID", "override")
+    ac = FakeAC([_rt("p_runtime", "s"), _rt("unused_runtime", "u")], {"s": [{"name": "DEFAULT", "status": "READY"}]})
+    dep = live_harness.discover_deployment_from_agentcore("p", "us-east-1", [], ac=ac, cognito=None)
+    assert dep.cognito_client_id == "override" and dep.supervisor_endpoint == "DEFAULT"
+
+
+def test_normalize_child_services_matches_runtime_names():
+    services = ["cloudops_full_runtime.cloudops_full_endpoint",
+                "cloudops_full_finops_agent_runtime.cloudops_full_finops_agent_endpoint",
+                "ops-excellence-agent"]
+    kids = ["finops-agent", "governance-agent", "ops-excellence-agent"]
+    assert live_harness.normalize_child_services(services, kids) == ["finops-agent", "ops-excellence-agent"]
