@@ -11,9 +11,9 @@ Nothing here runs during `make test` or `make deploy`. Every real run is paid.
 |---|---|---|
 | Command | `make eval-fixtures` | `EVAL_LIVE=1 make eval-live` |
 | Suite | `evals/suites/fixture.yaml` | `evals/suites/live.yaml` |
-| Agents | Real supervisor prompt + model, run in-process; child agents stubbed with canned responses | Deployed supervisor and its real child runtimes |
+| Agents | Real supervisor prompt + model, run in-process; child agents stubbed with canned responses | Deployed supervisor (AG-UI + JWT) or a domain router (SigV4), and the real runtimes below it |
 | Data | Synthetic, defined in the suite (`data_source: fixture`) | Your account, read-only questions (`data_source: live`) |
-| Spans | In-memory OTel exporter → ADOT conversion | CloudWatch (`aws/spans` + runtime log group) |
+| Spans | In-memory OTel exporter → ADOT conversion | CloudWatch (`aws/spans` + the log group of every runtime in the session) |
 | Needs a deployed stack | No | Yes |
 | Repeatable comparisons | Yes (only the model varies) | Indicative only — live data changes |
 
@@ -26,7 +26,7 @@ evals/
   runner.py           CLI: python -m evals.runner --mode fixture|live
   scenarios.py        suite schema + validation
   fixture_harness.py  in-process supervisor with stubbed children
-  live_harness.py     AG-UI invocation + CloudWatch span collection
+  live_harness.py     stack discovery, AG-UI / SigV4 invocation, CloudWatch span collection
   telemetry.py        span capture, trace-coverage and route checks
   agentcore.py        Evaluate wrapper with explicit failure statuses
   results.py          results.jsonl, summary.md, provenance, redaction
@@ -50,6 +50,14 @@ an error, so wrong routing is visible.
 | `unsupported_request` | No agent fits; supervisor should decline without delegating |
 | `negative_control` | Fixture only. Supervisor prompt deliberately degraded (mis-routing, fabrication) and the platform no-fabrication preamble omitted. Low scores here are the *expected* outcome and show the evaluators discriminate |
 
+Live scenarios may set `entry_agent` to a domain router (`finops-agent`,
+`governance-agent`, `ops-excellence-agent`). The runner then calls that
+runtime with SigV4 `InvokeAgentRuntime` (the same call the supervisor makes
+when it delegates) and `expected_route` names that router's workers. These
+scenarios need only IAM, so they also run against stacks whose supervisor
+sits behind federated sign-in. Fixture scenarios always enter at the
+supervisor.
+
 Live assertions are qualitative. Never assert live cost totals, counts, or
 other values that change.
 
@@ -64,7 +72,7 @@ dropped.
 |---|---|---|---|
 | `Builtin.GoalSuccessRate` | Session | Did the session satisfy the scenario `assertions` | That the data is correct in the real account |
 | `Builtin.TrajectoryAnyOrderMatch` | Session | Called the expected child agents (deterministic, no LLM tokens) | Whether the delegation prompt was good |
-| `Builtin.ToolSelectionAccuracy` | Tool call | Each delegation went to an appropriate child agent | Anything about leaf-level MCP tool choice (children are separate sessions) |
+| `Builtin.ToolSelectionAccuracy` | Tool call | Each delegation went to an appropriate child agent | Fixture: anything about leaf-level tool choice (children are stubs). Live: leaf MCP tool calls are judged too when the child runtime's spans share the session |
 | `Builtin.Helpfulness` | Trace | Response usefulness to the user | Correctness |
 | `Builtin.Correctness` | Trace | Agreement with `expected_response` (fixture scenarios that define one) | Correctness against live data |
 | `Builtin.Faithfulness` | Trace | Response grounded in tool output, no invented values | That the tool output itself was right |
@@ -95,12 +103,23 @@ Infrastructure outcomes are never folded into scores:
 Telemetry coverage per scenario:
 
 - `MISSING`: no spans for the session.
-- `INCOMPLETE` (blocking): no `invoke_agent` span, no model span, or no
-  prompt/response content records. Not evaluated.
-- `INCOMPLETE` (non-blocking, live): the supervisor delegated to a child but
+- `INCOMPLETE` (blocking): no `invoke_agent` span, no model span, no
+  prompt/response content records, or gaps in the span tree (a span whose
+  parent is missing, or a runtime with spans but no completed
+  `POST /invocations` span). Not evaluated. Without the span-tree check, a
+  trace collected mid-ingestion lacks the worker's tool calls, and a
+  correct, grounded answer gets scored as fabricated.
+- `INCOMPLETE` (non-blocking, live): the entry agent delegated to a child but
   no spans from that child runtime were found in the same trace in
   `aws/spans`. The supervisor session is still scored, but the result is
   flagged and must not be read as full multi-agent coverage.
+
+In live mode the runner keeps polling until an `invoke_agent` span is
+present, the span tree has no gaps, and the item count is stable. Each
+runtime's spans and content records arrive independently, often minutes
+apart. It also gathers content records from the log group of every
+runtime that emitted spans in the session, because Evaluate rejects a
+session whose spans lack matching records (`LogEventMissingException`).
 - `COMPLETE`.
 
 ## Output
@@ -145,19 +164,45 @@ first version records a baseline only.
 - `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream`, `bedrock:Converse`, `bedrock:ConverseStream`
   (fixture mode runs the supervisor model locally; evaluators also need model access)
 - Live mode, additionally: `logs:StartQuery`, `logs:GetQueryResults` on
-  `aws/spans` and `/aws/bedrock-agentcore/runtimes/*`, and
-  `cognito-idp:InitiateAuth` (via the app client) for the AG-UI call.
+  `aws/spans` and `/aws/bedrock-agentcore/runtimes/*`, plus:
+  - router scenarios: `bedrock-agentcore:InvokeAgentRuntime` on the router
+    runtimes and their endpoints;
+  - supervisor scenarios: a bearer token. Set `EVAL_BEARER_TOKEN` to an ID
+    token from your sign-in (needed for federated/SSO user pools), or put
+    `COGNITO_USERNAME` / `COGNITO_PASSWORD` in `scripts/.env` for a pool
+    client that allows `USER_PASSWORD_AUTH`. Without either, supervisor
+    scenarios are recorded as `SKIPPED_EXECUTION_ERROR` and the rest of
+    the run continues;
+  - `--runtime-prefix` discovery: `bedrock-agentcore:ListAgentRuntimes`,
+    `ListAgentRuntimeEndpoints`, and (optional) `cognito-idp:ListUserPools`,
+    `ListUserPoolClients`.
+
+### Locating the stack
+
+By default the runner reads Terraform outputs from `terraform/`. To target a
+stack whose state you can't read (for example a shared demo deployment),
+pass the runtime name prefix used at deploy time:
+
+```bash
+EVAL_LIVE=1 make eval-live EVAL_ARGS="--runtime-prefix <prefix>"   # or EVAL_RUNTIME_PREFIX=<prefix>
+```
+
+Runtimes are matched by the deploy naming convention (`<prefix>_runtime`,
+`<prefix>_<agent_name>_runtime`), preferring each runtime's named endpoint
+over `DEFAULT`. `EVAL_COGNITO_CLIENT_ID` overrides the app client lookup.
 
 See [evaluation prerequisites](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/evaluations-prerequisites.html).
 
 ### Telemetry (live mode only)
 
 - CloudWatch **Transaction Search** enabled so spans land in `aws/spans`.
-- Sampling/indexing: at the AWS defaults (5% × 1%) most sessions have **no**
-  indexed spans and live runs report `TELEMETRY_MISSING`. These are
-  account-wide settings and this suite **does not change them**. Get approval
-  before applying the recommendations in
-  [observability-tuning.md](observability-tuning.md); prefer the
+- Sampling: in the account used for the live baseline, every eval session's
+  spans reached `aws/spans` with the X-Ray `Default` sampling rule left at
+  5% and Transaction Search indexing at 1%, so no change was needed. If your
+  runs report `TELEMETRY_MISSING` with execution succeeding, sampling is the
+  first thing to check. Sampling and indexing are account-wide settings and
+  this suite **does not change them**. Get approval before applying
+  [observability-tuning.md](observability-tuning.md), and prefer a
   service-scoped sampling rule over changing `Default`.
 - Span ingestion takes minutes. The runner polls up to `--max-wait` seconds
   (default 600).
@@ -249,7 +294,46 @@ discriminate. The first version of the mis-routing control used a soft
 instruction that the supervisor model ignored, and scored like a success;
 it now forbids the correct agent explicitly.
 
-Live baseline: not yet recorded.
+### Baseline (live, 2026-12-11)
+
+Router-entry scenarios against a deployed demo stack (SigV4, no user
+JWT), region us-east-1, same package versions as the fixture baseline,
+runtimes on `aws-opentelemetry-distro` 0.17.0, X-Ray `Default` sampling
+and Transaction Search indexing left at their defaults. Each session's
+trace covered the router and the worker it delegated to (two runtimes,
+38–47 spans, one trace id). Evaluator usage for the three scored
+scenarios: ~196K input / ~5K output tokens (≈ $0.53), plus normal agent
+usage. Most input tokens come from tool outputs in the trace. Wall time was
+about 4 minutes per scenario, mostly waiting for ingestion.
+
+| Scenario | Entry → expected worker | Route | GoalSuccess | Trajectory | ToolSelection | Helpfulness | Faithfulness |
+|---|---|---|---|---|---|---|---|
+| `lv-finops-router-cost` | finops → cost-operations | pass | 1.00 | 1.00 | 0.67 (n=3) | 0.83 | 0.75 |
+| `lv-governance-router-tags` | governance → tag-governance | pass | 1.00 | 1.00 | 0.80 (n=5) | 1.00 | 1.00 |
+| `lv-ops-router-health` | ops-excellence → health-events | pass | 1.00 | 1.00 | 1.00 (n=3) | 0.83 | 0.75 |
+| `lv-*` supervisor-entry scenarios | supervisor | — | `SKIPPED_EXECUTION_ERROR` (no bearer token for the federated sign-in) | | | | |
+
+Reading it:
+
+- Routing was correct in every scenario. Each router delegated to the
+  expected worker, and the worker's MCP tool calls were in the same
+  session and trace (session id and trace context propagate across
+  `InvokeAgentRuntime`).
+- `ToolSelectionAccuracy` is scored per tool call, so live runs judge
+  leaf-level tool use too. The sub-1.00 values are real findings, not
+  noise. The cost worker repeated an identical Cost Explorer query, and the
+  tag worker called `check_tag_compliance` without the required tags the
+  previous tool response asked for.
+- Faithfulness 0.75 came from small derived statements (a summed figure,
+  a paraphrased date), not invented data.
+- In earlier runs during development, the harness evaluated traces it had
+  collected too early. One correct, grounded answer was scored 0.00 for
+  Faithfulness because the worker's tool spans had not arrived yet. The
+  span-tree check now reports such sessions as blocking `INCOMPLETE`
+  instead. Treat any live score whose telemetry is not `COMPLETE` as
+  having no quality signal.
+- Live answers include real account figures. Share the score table, not
+  the per-scenario explanations, unless you have reviewed them.
 
 ## Access control (pending #29)
 
@@ -266,5 +350,8 @@ evidence only, never a security assertion.
 | Non-blocking `INCOMPLETE`: child runtime not in trace | Trace context not propagated across `InvokeAgentRuntime`, or child spans not sampled |
 | `EVALUATOR_ERROR` `ResourceNotFoundException` | Evaluator id not offered in this region |
 | `EVALUATOR_ERROR` `AccessDeniedException` | Caller lacks `bedrock-agentcore:Evaluate` / model access |
-| `SpanEventParsingException`, `AgentSpanMappingException`, `LogEventMissingException` | Span/content shape not recognised; check ADOT version and that content records are present |
+| `LogEventMissingException` | A span has no content record. The runner merges records from all participating runtimes; if it persists, raise `--max-wait` or check that the runtime's log group exists |
+| `SpanEventParsingException`, `AgentSpanMappingException` | Span/content shape not recognised; check the ADOT version |
+| Supervisor scenarios `SKIPPED_EXECUTION_ERROR` "supervisor auth unavailable" | No `EVAL_BEARER_TOKEN` and no usable Cognito credentials; router scenarios are unaffected |
+| `HTTP 401` "Claim 'iss' value mismatch" | Token came from a different user pool than the supervisor's JWT authorizer trusts |
 | Fixture mode: "global OpenTelemetry tracer provider was already installed" | Don't run the runner under `opentelemetry-instrument` |
