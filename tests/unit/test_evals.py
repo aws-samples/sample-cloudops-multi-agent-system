@@ -213,6 +213,41 @@ def test_coverage_flags_missing_child_runtime_but_still_evaluable():
     assert any("governance-agent" in p for p in cov.problems)
 
 
+def _tree(*items):
+    """items: (span_id, parent_id, op, kind, service)."""
+    out = []
+    for sid, parent, op, kind, svc in items:
+        d = _span(sid, op, service=svc)
+        d["kind"] = kind
+        if parent:
+            d["parentSpanId"] = parent
+        out.append(d)
+    return out
+
+
+def test_span_tree_complete_live_session():
+    docs = _tree(("a1", "ext", "", "SERVER", "router"), ("a2", "a1", "invoke_agent", "INTERNAL", "router"),
+                 ("a3", "a2", "execute_tool", "INTERNAL", "router"),
+                 ("b1", "zz", "", "SERVER", "worker"), ("b2", "b1", "invoke_agent", "INTERNAL", "worker"))
+    assert telemetry.span_tree_problems(docs) == []
+
+
+def test_span_tree_flags_partial_ingestion():
+    # Worker's agent span arrived, its SERVER span and the router's tool span did not.
+    docs = _tree(("a1", "ext", "", "SERVER", "router"), ("a2", "a1", "invoke_agent", "INTERNAL", "router"),
+                 ("a4", "a3", "", "CLIENT", "router"), ("b2", "b1", "invoke_agent", "INTERNAL", "worker"))
+    problems = telemetry.span_tree_problems(docs)
+    assert any("parent span is missing" in p for p in problems)
+    assert any("'worker'" in p and "SERVER" in p for p in problems)
+    cov = telemetry.check_coverage(telemetry.summarize(docs + [_content()]))
+    assert cov.blocking and not cov.evaluable
+
+
+def test_span_tree_ignores_fixture_sessions_without_server_spans():
+    docs = _tree(("1", None, "invoke_agent", "INTERNAL", "supervisor"), ("2", "1", "chat", "INTERNAL", "supervisor"))
+    assert telemetry.span_tree_problems(docs) == []
+
+
 def test_route_check():
     kids = ["finops-agent", "governance-agent"]
     s = telemetry.summarize(_session("governance-agent", "get_report"))
@@ -549,6 +584,16 @@ def _live_run():
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc)
     return live_harness.LiveRun(session_id="s1", started_at=now, finished_at=now)
+
+
+def test_collect_waits_for_complete_span_tree():
+    partial = _tree(("b2", "b1", "invoke_agent", "INTERNAL", "worker")) + [_content()]
+    complete = _tree(("b1", "x", "", "SERVER", "worker"), ("b2", "b1", "invoke_agent", "INTERNAL", "worker"),
+                     ("b3", "b2", "chat", "INTERNAL", "worker")) + [_content()]
+    col = FakeCollector([partial, partial, complete, complete])
+    docs = live_harness.collect_session_spans(_dep(), _live_run(), max_wait=600, poll=1,
+                                              collector=col, sleep=lambda s: None)
+    assert docs == complete and col.calls == 4
 
 
 def test_collect_waits_past_content_only_batch_until_stable():

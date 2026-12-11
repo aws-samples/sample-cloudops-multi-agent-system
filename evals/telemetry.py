@@ -99,6 +99,7 @@ class ToolCall:
 class SpanSummary:
     span_count: int = 0
     content_record_count: int = 0
+    tree_problems: list[str] = field(default_factory=list)
     trace_ids: list[str] = field(default_factory=list)
     session_ids: list[str] = field(default_factory=list)
     services: list[str] = field(default_factory=list)
@@ -117,6 +118,7 @@ class SpanSummary:
             "trace_ids": self.trace_ids,
             "session_ids": self.session_ids,
             "services": self.services,
+            "tree_problems": list(self.tree_problems),
             "agent_span_count": self.agent_span_count,
             "model_span_count": self.model_span_count,
             "tool_calls": [
@@ -124,6 +126,36 @@ class SpanSummary:
                 for t in self.tool_calls
             ],
         }
+
+
+def span_tree_problems(spans: list[dict[str, Any]]) -> list[str]:
+    """Structural gaps that mean spans are still being ingested.
+
+    Spans reach ``aws/spans`` in per-runtime batches, so an early collection
+    can hold a runtime's agent spans without the tool calls that produced
+    their answer, and the evaluators would score a correct, grounded
+    answer as fabricated. Two checks:
+
+    - every non-SERVER span's parent is present (a runtime's
+      ``POST /invocations`` SERVER span is the only legitimate orphan: its
+      parent is the caller's or the service's span);
+    - live sessions (any SERVER span present): every runtime that emitted
+      spans also has its SERVER span, which ends last in that runtime.
+    """
+    ids = {d.get("spanId") for d in spans}
+    problems: list[str] = []
+    orphans = [d for d in spans
+               if d.get("parentSpanId") and d["parentSpanId"] not in ids
+               and str(d.get("kind", "")).upper() != "SERVER"]
+    if orphans:
+        names = sorted({str(d.get("name", "?")) for d in orphans})[:5]
+        problems.append(f"{len(orphans)} span(s) whose parent span is missing (e.g. {', '.join(names)})")
+    if any(str(d.get("kind", "")).upper() == "SERVER" for d in spans):
+        with_server = {_service(d) for d in spans if str(d.get("kind", "")).upper() == "SERVER"}
+        for svc in dict.fromkeys(_service(d) for d in spans):
+            if svc and svc not in with_server:
+                problems.append(f"runtime '{svc}' has spans but no completed invocation (SERVER) span")
+    return problems
 
 
 def summarize(docs: Iterable[dict[str, Any]]) -> SpanSummary:
@@ -169,6 +201,7 @@ def summarize(docs: Iterable[dict[str, Any]]) -> SpanSummary:
                 )
             )
     summary.trace_ids = list(traces)
+    summary.tree_problems = span_tree_problems(spans)
     summary.session_ids = list(sessions)
     summary.services = list(services)
     return summary
@@ -179,7 +212,7 @@ class CoverageReport:
     """Telemetry verdict for one session.
 
     ``blocking`` problems mean the session cannot be meaningfully evaluated
-    (no agent span, no model span, no content). Non-blocking problems — e.g.
+    (no agent span, no model span, no content, gaps in the span tree). Non-blocking problems — e.g.
     a child runtime's spans not found in the same trace — still allow the
     supervisor session to be scored, but the result is flagged INCOMPLETE so
     it is never mistaken for full multi-agent coverage.
@@ -223,6 +256,7 @@ def check_coverage(
         problems.append("no model (chat) span")
     if summary.content_record_count == 0:
         problems.append("no conversation/tool content records (prompts and responses not captured)")
+    problems.extend(f"span tree incomplete: {p}" for p in summary.tree_problems)
     if len(summary.session_ids) > 1:
         problems.append(f"spans span multiple session ids: {len(summary.session_ids)}")
     blocking = bool(problems)

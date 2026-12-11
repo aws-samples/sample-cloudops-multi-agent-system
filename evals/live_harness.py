@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from evals.scenarios import Scenario
+from evals.telemetry import summarize
 
 logger = logging.getLogger(__name__)
 
@@ -383,11 +384,13 @@ def collect_session_spans(dep: Deployment, run: LiveRun, max_wait: int = 600, po
                           agent: str = "supervisor", collector=None, sleep=time.sleep) -> list[dict]:
     """Session spans + content records for ``agent`` (aws/spans + its runtime log group).
 
-    Runtime-log content records and ``aws/spans`` ingest independently, so the
-    SDK collector can return as soon as *either* has data. Keep polling until
-    an agent span is present and the item count is stable between two polls,
-    or ``max_wait`` elapses (then return whatever exists; coverage checks
-    report what is missing).
+    Runtime-log content records and ``aws/spans`` ingest independently, and
+    each runtime's spans arrive in their own batches, so the SDK collector
+    can return a partial session. Keep polling until an agent span is
+    present, the span tree has no gaps (see ``telemetry.span_tree_problems``),
+    and the item count is stable between two polls, or ``max_wait`` elapses.
+    A session still incomplete at the deadline is reported blocking
+    INCOMPLETE and not evaluated.
     """
     if collector is None:
         from bedrock_agentcore.evaluation import CloudWatchAgentSpanCollector
@@ -407,10 +410,9 @@ def collect_session_spans(dep: Deployment, run: LiveRun, max_wait: int = 600, po
             start_time=run.started_at - timedelta(minutes=1),
             end_time=datetime.now(timezone.utc),
         ) or []
-        has_agent_span = any(
-            (d.get("attributes") or {}).get("gen_ai.operation.name") == "invoke_agent" for d in docs
-        )
-        if has_agent_span and len(docs) == previous:
+        summary = summarize(docs)
+        ready = summary.agent_span_count > 0 and not summary.tree_problems
+        if ready and len(docs) == previous:
             return docs
         previous = len(docs)
         if time.monotonic() >= deadline:
