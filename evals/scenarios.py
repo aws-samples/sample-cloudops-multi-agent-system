@@ -72,6 +72,9 @@ class Scenario:
     system_prompt_override: str | None = None
     # Free-form expectation of how scores should look, for the summary.
     expected_outcome: str = ""
+    # Agent the prompt is sent to. Live mode only may target a mid-level
+    # router directly (SigV4 InvokeAgentRuntime) instead of the supervisor.
+    entry_agent: str = "supervisor"
 
     @property
     def data_source(self) -> str:
@@ -130,6 +133,12 @@ def _parse_scenario(raw: dict[str, Any], suite_mode: str, where: str) -> Scenari
         if missing:
             raise ScenarioError(f"{where}: expected_route agents without fixtures: {missing}")
 
+    entry_agent = raw.get("entry_agent", "supervisor")
+    if not isinstance(entry_agent, str) or not entry_agent:
+        raise ScenarioError(f"{where}: entry_agent must be a non-empty string")
+    if mode == "fixture" and entry_agent != "supervisor":
+        raise ScenarioError(f"{where}: fixture scenarios always enter at the supervisor")
+
     override = raw.get("system_prompt_override")
     if override is not None and raw["kind"] != "negative_control":
         raise ScenarioError(f"{where}: system_prompt_override is only allowed for negative_control")
@@ -150,6 +159,7 @@ def _parse_scenario(raw: dict[str, Any], suite_mode: str, where: str) -> Scenari
         fixtures=fixtures,
         system_prompt_override=override,
         expected_outcome=str(raw.get("expected_outcome", "")).strip(),
+        entry_agent=entry_agent,
     )
 
 

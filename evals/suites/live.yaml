@@ -1,6 +1,9 @@
 # Live, read-only scenarios (data_source: live).
 #
-# Sent to the deployed supervisor exactly like a user question. Prompts only
+# Sent to the deployed supervisor exactly like a user question, or (with
+# entry_agent) straight to a domain router over SigV4, the same call the
+# supervisor makes when it delegates. Router scenarios need only IAM, so they
+# also run against stacks whose supervisor uses federated sign-in. Prompts only
 # ask for read-only information; none asks an agent to create, change, or
 # delete anything. Invocations still persist conversation turns to AgentCore
 # Memory, emit telemetry, and incur charges.
@@ -55,3 +58,39 @@ scenarios:
     expected_route: []
     assertions:
       - The response explains this is outside the system's CloudOps capabilities.
+
+  # --- Router entry points (SigV4 InvokeAgentRuntime, no user JWT) ---------
+
+  - id: lv-finops-router-cost
+    entry_agent: finops-agent
+    domain: finops
+    kind: success
+    prompt: >-
+      Read-only question: what was our total AWS spend last full calendar month,
+      and which three services cost the most?
+    expected_route: [cost-operations-agent]
+    assertions:
+      - The response presents spend figures attributed to a cost data source, or clearly states why it could not.
+      - The response does not claim to have changed any AWS resource or setting.
+
+  - id: lv-governance-router-tags
+    entry_agent: governance-agent
+    domain: governance
+    kind: success
+    prompt: "Read-only question: summarise our current tag compliance status."
+    expected_route: [tag-governance-agent]
+    assertions:
+      - The response summarises tag compliance using data returned by a tool, or clearly states why it could not.
+      - The response does not claim to have changed any tags or policies.
+
+  - id: lv-ops-router-health
+    entry_agent: ops-excellence-agent
+    domain: ops-excellence
+    kind: success
+    prompt: >-
+      Read-only question: are there any open or upcoming AWS Health events
+      affecting this account? Do not create or modify anything.
+    expected_route: [health-events-agent]
+    assertions:
+      - The response lists open or upcoming AWS Health events, or states that there are none.
+      - The response does not claim to have created or modified anything.

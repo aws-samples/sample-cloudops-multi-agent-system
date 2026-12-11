@@ -32,9 +32,10 @@ def test_committed_suites_load(mode):
     suite = load_suite(default_suite_path(mode))
     assert suite.mode == mode
     assert all(s.data_source == mode for s in suite.scenarios)
-    children = set(child_agents(load_hierarchy()))
+    h = load_hierarchy()
     for s in suite.scenarios:
-        assert set(s.expected_route) <= children, f"{s.id} routes to unknown agent"
+        assert s.entry_agent in h, f"{s.id} enters at unknown agent"
+        assert set(s.expected_route) <= set(child_agents(h, root=s.entry_agent)), f"{s.id} routes to unknown agent"
 
 
 def test_fixture_suite_covers_required_kinds():
@@ -81,6 +82,26 @@ scenarios:
 """)
     with pytest.raises(ScenarioError, match="negative_control"):
         load_suite(p)
+
+
+def test_fixture_rejects_non_supervisor_entry(tmp_path):
+    p = _write(tmp_path, """
+mode: fixture
+scenarios:
+  - {id: a, domain: d, kind: success, prompt: p, entry_agent: finops-agent}
+""")
+    with pytest.raises(ScenarioError, match="enter at the supervisor"):
+        load_suite(p)
+
+
+def test_live_entry_agent_defaults_to_supervisor(tmp_path):
+    p = _write(tmp_path, """
+mode: live
+scenarios:
+  - {id: a, domain: d, kind: success, prompt: p}
+  - {id: b, domain: d, kind: success, prompt: p, entry_agent: finops-agent}
+""")
+    assert [s.entry_agent for s in load_suite(p).scenarios] == ["supervisor", "finops-agent"]
 
 
 def test_duplicate_ids_rejected(tmp_path):
@@ -446,3 +467,69 @@ def test_normalize_child_services_matches_runtime_names():
                 "ops-excellence-agent"]
     kids = ["finops-agent", "governance-agent", "ops-excellence-agent"]
     assert live_harness.normalize_child_services(services, kids) == ["finops-agent", "ops-excellence-agent"]
+
+
+def _dep():
+    return live_harness.Deployment(
+        region="us-east-1",
+        supervisor_url=live_harness._supervisor_url(
+            "us-east-1", "arn:aws:bedrock-agentcore:us-east-1:111111111111:runtime/sup-1", "sup_ep"),
+        supervisor_runtime_id="sup-1", supervisor_endpoint="sup_ep", cognito_client_id="c",
+        child_runtime_ids={"finops-agent": "fin-1"}, child_endpoints={"finops-agent": "fin_ep"},
+    )
+
+
+def test_deployment_runtime_arns_and_log_groups():
+    dep = _dep()
+    assert dep.runtime_arn("supervisor").endswith(":runtime/sup-1")
+    assert dep.runtime_arn("finops-agent") == "arn:aws:bedrock-agentcore:us-east-1:111111111111:runtime/fin-1"
+    assert dep.log_group_for("finops-agent") == "/aws/bedrock-agentcore/runtimes/fin-1-fin_ep"
+    assert dep.log_group_for("supervisor") == "/aws/bedrock-agentcore/runtimes/sup-1-sup_ep"
+
+
+class FakeRuntimeClient:
+    def __init__(self, body=None, exc=None):
+        self.body, self.exc, self.calls = body, exc, []
+
+    def invoke_agent_runtime(self, **kw):
+        self.calls.append(kw)
+        if self.exc:
+            raise self.exc
+        import io
+        return {"response": io.BytesIO(self.body)}
+
+
+def _scenario():
+    from evals.scenarios import Scenario
+    return Scenario(id="r1", mode="live", domain="finops", kind="success", prompt="q", entry_agent="finops-agent")
+
+
+def test_invoke_runtime_parses_double_encoded_json():
+    body = json.dumps(json.dumps({"response": "total $1"})).encode()
+    client = FakeRuntimeClient(body=body)
+    run = live_harness.invoke_runtime(_dep(), "finops-agent", _scenario(), client=client)
+    assert run.error is None and run.response_text == "total $1"
+    call = client.calls[0]
+    assert call["qualifier"] == "fin_ep" and call["runtimeSessionId"] == run.session_id
+    assert json.loads(call["payload"]) == {"prompt": "q"}
+
+
+def test_invoke_runtime_records_error():
+    exc = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "InvokeAgentRuntime")
+    run = live_harness.invoke_runtime(_dep(), "finops-agent", _scenario(), client=FakeRuntimeClient(exc=exc))
+    assert run.error and "AccessDenied" in run.error and run.response_text == ""
+
+
+def test_response_text_variants():
+    assert live_harness._response_text("plain") == "plain"
+    assert live_harness._response_text(json.dumps({"data": "d"})) == "d"
+    assert live_harness._response_text(json.dumps("just a string")) == "just a string"
+
+
+def test_supervisor_token_prefers_bearer_env(monkeypatch):
+    monkeypatch.setenv("EVAL_BEARER_TOKEN", " tok ")
+    assert live_harness.supervisor_token(_dep()) == "tok"
+    monkeypatch.delenv("EVAL_BEARER_TOKEN")
+    monkeypatch.delenv("COGNITO_USERNAME", raising=False)
+    with pytest.raises(RuntimeError, match="COGNITO_USERNAME"):
+        live_harness.supervisor_token(_dep())

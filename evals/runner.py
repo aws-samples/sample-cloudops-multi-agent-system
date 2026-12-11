@@ -127,23 +127,45 @@ def _run_fixture(scenarios, suite, args, ev, writer, child_names) -> None:
         ))
 
 
-def _run_live(scenarios, suite, args, ev, writer, child_names) -> None:
+def _run_live(scenarios, suite, args, ev, writer, hierarchy) -> None:
     from evals import live_harness
+    from evals.fixture_harness import child_agents
 
+    agents = [n for n in hierarchy if n != "supervisor"]
     if args.runtime_prefix:
-        dep = live_harness.discover_deployment_from_agentcore(args.runtime_prefix, args.region, child_names)
+        dep = live_harness.discover_deployment_from_agentcore(args.runtime_prefix, args.region, agents)
     else:
         dep = live_harness.discover_deployment()
-    logger.info("Live target: supervisor %s (endpoint %s), %d child runtime(s)",
+    logger.info("Live target: supervisor %s (endpoint %s), %d other runtime(s)",
                 dep.supervisor_runtime_id, dep.supervisor_endpoint, len(dep.child_runtime_ids))
-    token = live_harness.cognito_token(dep)
+    token: str | None = None
+    token_error: str | None = None
     for sc in scenarios:
-        logger.info("[live] %s", sc.id)
-        run = live_harness.invoke(dep, token, sc)
+        entry = sc.entry_agent
+        logger.info("[live] %s (entry: %s)", sc.id, entry)
+        child_names = child_agents(hierarchy, root=entry)
+        if entry == "supervisor":
+            if token is None and token_error is None:
+                try:
+                    token = live_harness.supervisor_token(dep)
+                except Exception as exc:  # noqa: BLE001 - skip supervisor scenarios cleanly
+                    token_error = f"supervisor auth unavailable: {exc}"
+                    logger.warning("  %s", token_error)
+            if token_error:
+                now = datetime.now(timezone.utc)
+                run = live_harness.LiveRun(session_id="", started_at=now, finished_at=now, error=token_error)
+            else:
+                run = live_harness.invoke(dep, token, sc)
+        elif entry not in dep.child_runtime_ids:
+            now = datetime.now(timezone.utc)
+            run = live_harness.LiveRun(session_id="", started_at=now, finished_at=now,
+                                       error=f"no deployed runtime found for entry agent '{entry}'")
+        else:
+            run = live_harness.invoke_runtime(dep, entry, sc)
         spans: list[dict] = []
         if not run.error:
             logger.info("  waiting for span ingestion (up to %ss)…", args.max_wait)
-            spans = live_harness.collect_session_spans(dep, run, max_wait=args.max_wait)
+            spans = live_harness.collect_session_spans(dep, run, max_wait=args.max_wait, agent=entry)
         summary = telemetry.summarize(spans)
         raw_services = live_harness.child_services_in_traces(dep, summary.trace_ids, run)
         child_seen = live_harness.normalize_child_services(raw_services, child_names)
@@ -157,7 +179,8 @@ def _run_live(scenarios, suite, args, ev, writer, child_names) -> None:
             telemetry=coverage.as_dict(), span_summary=summary.as_dict(), checks=checks,
             evaluations=evaluations, expected_outcome=sc.expected_outcome,
             response_excerpt=run.response_text[:300],
-            extra={"child_services_in_trace": child_seen, "sse_tool_calls": run.sse_tool_calls,
+            extra={"entry_agent": entry, "child_services_in_trace": child_seen,
+                   "sse_tool_calls": run.sse_tool_calls,
                    "duration_s": (run.finished_at - run.started_at).total_seconds()},
         ))
 
@@ -178,14 +201,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Suite {suite.path.name}: {len(scenarios)} scenario(s), evaluators: {', '.join(all_evaluators)}")
     if args.dry_run:
         for s in scenarios:
-            print(f"  - {s.id} [{s.domain}/{s.kind}] route={list(s.expected_route) or '(none)'}")
+            print(f"  - {s.id} [{s.domain}/{s.kind}] entry={s.entry_agent} route={list(s.expected_route) or '(none)'}")
         return 0
     if args.mode == "live" and os.environ.get("EVAL_LIVE") != "1":
         raise SystemExit("Live mode invokes the deployed stack and incurs charges; set EVAL_LIVE=1 to proceed.")
 
     from evals.fixture_harness import child_agents, load_hierarchy
 
-    child_names = child_agents(load_hierarchy())
+    hierarchy = load_hierarchy()
+    child_names = child_agents(hierarchy)
     ev = AgentCoreEvaluator(region=args.region)
     infos = [ev.describe(e) for e in all_evaluators]
     evaluator_config = [
@@ -207,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode == "fixture":
             _run_fixture(scenarios, suite, args, ev, writer, child_names)
         else:
-            _run_live(scenarios, suite, args, ev, writer, child_names)
+            _run_live(scenarios, suite, args, ev, writer, hierarchy)
     finally:
         summary_path = writer.close()
     print(f"\nResults: {writer.dir / 'results.jsonl'}\nSummary: {summary_path}")

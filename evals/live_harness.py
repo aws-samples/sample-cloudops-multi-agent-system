@@ -1,4 +1,5 @@
-"""Live mode: invoke the deployed supervisor, then collect its telemetry.
+"""Live mode: invoke the deployed supervisor (AG-UI + JWT) or a domain router
+(SigV4), then collect its telemetry.
 
 Scenarios are read-only questions; nothing here mutates the AWS resources the
 agents inspect. Invocations still behave like normal user traffic: they write
@@ -86,6 +87,26 @@ class Deployment:
             for name, rid in self.child_runtime_ids.items()
         }
 
+    # ``child_runtime_ids`` holds every non-supervisor agent found (routers and
+    # workers), keyed by hierarchy name.
+
+    @property
+    def supervisor_arn(self) -> str:
+        return unquote(self.supervisor_url.split("/runtimes/", 1)[1].split("/invocations", 1)[0])
+
+    def runtime_arn(self, agent: str) -> str:
+        if agent == "supervisor":
+            return self.supervisor_arn
+        return f"{self.supervisor_arn.rsplit('/', 1)[0]}/{self.child_runtime_ids[agent]}"
+
+    def endpoint_for(self, agent: str) -> str:
+        return self.supervisor_endpoint if agent == "supervisor" else self.child_endpoints.get(agent, "DEFAULT")
+
+    def log_group_for(self, agent: str) -> str:
+        if agent == "supervisor":
+            return self.supervisor_log_group
+        return self.log_group(self.child_runtime_ids[agent], self.endpoint_for(agent))
+
 
 def discover_deployment() -> Deployment:
     """Read the deployed stack's identifiers from Terraform outputs."""
@@ -171,15 +192,13 @@ def discover_deployment_from_agentcore(
 
     client_id = os.environ.get("EVAL_COGNITO_CLIENT_ID", "")
     if not client_id:
-        cognito = cognito or boto3.client("cognito-idp", region_name=region)
-        pool_name = f"{runtime_prefix.replace('_', '-')}-user-pool"
-        pools = [p for p in cognito.list_user_pools(MaxResults=60).get("UserPools", []) if p["Name"] == pool_name]
-        if len(pools) != 1:
-            raise RuntimeError(f"Expected one Cognito pool named '{pool_name}', found {len(pools)}; set EVAL_COGNITO_CLIENT_ID")
-        clients = cognito.list_user_pool_clients(UserPoolId=pools[0]["Id"], MaxResults=60).get("UserPoolClients", [])
-        if len(clients) != 1:
-            raise RuntimeError(f"Expected one app client in '{pool_name}', found {len(clients)}; set EVAL_COGNITO_CLIENT_ID")
-        client_id = clients[0]["ClientId"]
+        # Only supervisor scenarios using Cognito password auth need this, so
+        # a failed lookup is a warning; router (SigV4) scenarios still run.
+        try:
+            client_id = _cognito_client_id(cognito or boto3.client("cognito-idp", region_name=region), runtime_prefix)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Cognito client lookup failed (%s); supervisor scenarios need EVAL_BEARER_TOKEN "
+                           "or EVAL_COGNITO_CLIENT_ID", exc)
 
     return Deployment(
         region=region,
@@ -192,11 +211,35 @@ def discover_deployment_from_agentcore(
     )
 
 
+def _cognito_client_id(cognito, runtime_prefix: str) -> str:
+    pool_name = f"{runtime_prefix.replace('_', '-')}-user-pool"
+    pools = [p for p in cognito.list_user_pools(MaxResults=60).get("UserPools", []) if p["Name"] == pool_name]
+    if len(pools) != 1:
+        raise RuntimeError(f"expected one Cognito pool named '{pool_name}', found {len(pools)}")
+    clients = cognito.list_user_pool_clients(UserPoolId=pools[0]["Id"], MaxResults=60).get("UserPoolClients", [])
+    if len(clients) != 1:
+        raise RuntimeError(f"expected one app client in '{pool_name}', found {len(clients)}")
+    return clients[0]["ClientId"]
+
+
+def supervisor_token(dep: Deployment) -> str:
+    """Bearer token for the supervisor's JWT authorizer.
+
+    ``EVAL_BEARER_TOKEN`` (an ID token obtained elsewhere, e.g. a Midway /
+    federated portal sign-in) takes precedence over Cognito password auth,
+    which only works for pools/clients that allow USER_PASSWORD_AUTH.
+    """
+    token = os.environ.get("EVAL_BEARER_TOKEN", "").strip()
+    return token or cognito_token(dep)
+
+
 def cognito_token(dep: Deployment) -> str:
     import boto3
 
     user = os.environ.get("COGNITO_USERNAME", "")
     password = os.environ.get("COGNITO_PASSWORD", "")
+    if not dep.cognito_client_id:
+        raise RuntimeError("no Cognito app client id (set EVAL_BEARER_TOKEN or EVAL_COGNITO_CLIENT_ID)")
     if not user or not password:
         raise RuntimeError("COGNITO_USERNAME / COGNITO_PASSWORD not set (scripts/.env)")
     resp = boto3.client("cognito-idp", region_name=dep.region).initiate_auth(
@@ -279,17 +322,70 @@ def invoke(dep: Deployment, token: str, scenario: Scenario, timeout: float = 300
     return run
 
 
+def invoke_runtime(dep: Deployment, agent: str, scenario: Scenario, timeout: int = 300, client=None) -> LiveRun:
+    """Invoke a non-supervisor agent runtime directly with SigV4.
+
+    This is exactly how the supervisor delegates (``registry._delegate``), so
+    it exercises the real router → worker → Gateway/MCP tool chain without
+    the supervisor's user-facing JWT authorizer.
+    """
+    import boto3
+    from botocore.config import Config
+
+    session_id = f"eval-{scenario.id}-{uuid.uuid4()}"
+    run = LiveRun(session_id=session_id, started_at=datetime.now(timezone.utc), finished_at=datetime.now(timezone.utc))
+    client = client or boto3.client(
+        "bedrock-agentcore", region_name=dep.region,
+        config=Config(read_timeout=timeout, connect_timeout=10, retries={"max_attempts": 1}),
+    )
+    try:
+        resp = client.invoke_agent_runtime(
+            agentRuntimeArn=dep.runtime_arn(agent),
+            qualifier=dep.endpoint_for(agent),
+            runtimeSessionId=session_id,
+            payload=json.dumps({"prompt": scenario.prompt}).encode("utf-8"),
+            contentType="application/json",
+            accept="application/json",
+        )
+        body = resp.get("response", b"")
+        text = body.read().decode("utf-8") if hasattr(body, "read") else (
+            body.decode("utf-8") if isinstance(body, bytes) else str(body))
+        run.response_text = _response_text(text)
+    except Exception as exc:  # noqa: BLE001 - recorded as an execution error
+        run.error = f"{type(exc).__name__}: {exc}"
+    finally:
+        run.finished_at = datetime.now(timezone.utc)
+    return run
+
+
+def _response_text(raw: str) -> str:
+    """Mirror registry._delegate: plain text, JSON dict, or double-encoded JSON."""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except (json.JSONDecodeError, TypeError):
+                return parsed
+        if isinstance(parsed, dict):
+            return str(parsed.get("response", parsed.get("data", raw)))
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return raw
+
+
 # ---------------------------------------------------------------------------
 # Telemetry collection
 # ---------------------------------------------------------------------------
 
 
-def collect_session_spans(dep: Deployment, run: LiveRun, max_wait: int = 600, poll: int = 30) -> list[dict]:
-    """Supervisor session spans + content records (aws/spans + runtime log group)."""
+def collect_session_spans(dep: Deployment, run: LiveRun, max_wait: int = 600, poll: int = 30,
+                          agent: str = "supervisor") -> list[dict]:
+    """Session spans + content records for ``agent`` (aws/spans + its runtime log group)."""
     from bedrock_agentcore.evaluation import CloudWatchAgentSpanCollector
 
     collector = CloudWatchAgentSpanCollector(
-        log_group_name=dep.supervisor_log_group,
+        log_group_name=dep.log_group_for(agent),
         region=dep.region,
         max_wait_seconds=max_wait,
         poll_interval_seconds=poll,
