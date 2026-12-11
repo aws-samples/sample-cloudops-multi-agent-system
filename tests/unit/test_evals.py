@@ -654,3 +654,95 @@ def test_collect_participant_content_waits_for_late_records():
     assert col.calls == 2 and late in out
     # chat spans without records do not block
     assert live_harness.spans_missing_content(out) == []
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+
+
+def test_service_matching_prefers_longest_agent_name():
+    services = ["cloudops_full_tag_governance_agent_runtime.DEFAULT"]
+    # Router-level view: the worker runtime must not count as the router.
+    assert live_harness.normalize_child_services(services, ["finops-agent", "governance-agent"]) == []
+    assert live_harness.agents_in_services(services, ["governance-agent", "tag-governance-agent"]) == [
+        "tag-governance-agent"]
+    assert live_harness.service_agent("cloudops_full_governance_agent_runtime.ep", ["governance-agent"]) == "governance-agent"
+
+
+def test_describe_retries_throttling_and_does_not_cache_failures(monkeypatch):
+    monkeypatch.setattr(agentcore.time, "sleep", lambda s: None)
+
+    class FlakyCP:
+        calls = 0
+
+        def get_evaluator(self, evaluatorId):
+            FlakyCP.calls += 1
+            if FlakyCP.calls == 1:
+                raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow"}}, "GetEvaluator")
+            return {"level": "TRACE", "evaluatorName": evaluatorId}
+
+    ev = agentcore.AgentCoreEvaluator("us-east-1", dp_client=FakeDP(_ok), cp_client=FlakyCP(), max_retries=3)
+    assert ev.describe("Builtin.Helpfulness").available and FlakyCP.calls == 2
+
+    ev1 = agentcore.AgentCoreEvaluator("us-east-1", dp_client=FakeDP(_ok), cp_client=FakeCP({}), max_retries=1)
+    assert not ev1.describe("X").available
+    ev1.cp.levels["X"] = "SESSION"
+    assert ev1.describe("X").available  # failure was not cached
+
+
+def test_persistent_throttling_is_service_unavailable(monkeypatch):
+    monkeypatch.setattr(agentcore.time, "sleep", lambda s: None)
+
+    def throttled(kw):
+        raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow"}}, "Evaluate")
+
+    ev = agentcore.AgentCoreEvaluator("us-east-1", dp_client=FakeDP(throttled), cp_client=FakeCP({"E": "SESSION"}),
+                                      max_retries=2)
+    rec = _run(ev, "E")[0]
+    assert rec.status == agentcore.STATUS_SERVICE_UNAVAILABLE and len(ev.dp.calls) == 2
+    with pytest.raises(ValueError):
+        agentcore.AgentCoreEvaluator("us-east-1", dp_client=FakeDP(_ok), cp_client=FakeCP({}), max_retries=0)
+
+
+def test_coverage_reports_child_lookup_failure_separately():
+    s = telemetry.summarize(_session("finops-agent"))
+    cov = telemetry.check_coverage(s, child_agents=["finops-agent"], child_services_seen=[],
+                                   child_lookup_error="TimeoutError: slow")
+    assert cov.status == telemetry.TELEMETRY_INCOMPLETE and not cov.blocking
+    assert cov.problems == ("could not check child runtimes in the trace: TimeoutError: slow",)
+
+
+def test_insights_raises_on_failed_query():
+    class Logs:
+        def start_query(self, **kw):
+            return {"queryId": "q"}
+
+        def get_query_results(self, queryId):
+            return {"status": "Failed"}
+
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    with pytest.raises(RuntimeError, match="failed"):
+        live_harness._insights(Logs(), "g", "q", now, now)
+
+
+def test_cognito_lookup_follows_pagination():
+    class PagedCognito:
+        def list_user_pools(self, MaxResults, NextToken=None):
+            if NextToken is None:
+                return {"UserPools": [{"Name": "other", "Id": "x"}], "NextToken": "p2"}
+            return {"UserPools": [{"Name": "p-user-pool", "Id": "pool"}]}
+
+        def list_user_pool_clients(self, UserPoolId, MaxResults, NextToken=None):
+            return {"UserPoolClients": [{"ClientId": "c1"}]}
+
+    assert live_harness._cognito_client_id(PagedCognito(), "p") == "c1"
+
+
+def test_dry_run_tolerates_ids_from_the_other_suite(capsys):
+    from evals import runner
+    assert runner.main(["--mode", "live", "--dry-run", "--scenario", "fx-finops-monthly-spend"]) == 0
+    assert "not in live.yaml" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        runner._select(load_suite(default_suite_path("live")), ["nope"])

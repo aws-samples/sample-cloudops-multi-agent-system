@@ -38,7 +38,10 @@ TRAJECTORY_EVALUATORS = {
     "Builtin.TrajectoryAnyOrderMatch",
 }
 
-_UNAVAILABLE_CODES = {"InternalServerException", "ServiceUnavailableException", "UnknownOperationException"}
+# Throttling only reaches classification after retries are exhausted: a
+# capacity problem, not a broken evaluator or input.
+_UNAVAILABLE_CODES = {"InternalServerException", "ServiceUnavailableException", "UnknownOperationException",
+                      "ThrottlingException"}
 _RETRYABLE_CODES = {"ThrottlingException", "InternalServerException"}
 
 
@@ -101,6 +104,8 @@ class AgentCoreEvaluator:
         self.region = region
         self.dp = dp_client or boto3.client("bedrock-agentcore", region_name=region, config=cfg)
         self.cp = cp_client or boto3.client("bedrock-agentcore-control", region_name=region, config=cfg)
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self.max_retries = max_retries
         self._info: dict[str, EvaluatorInfo] = {}
 
@@ -110,7 +115,7 @@ class AgentCoreEvaluator:
         if evaluator_id in self._info:
             return self._info[evaluator_id]
         try:
-            resp = self.cp.get_evaluator(evaluatorId=evaluator_id)
+            resp = self._with_retries(evaluator_id, lambda: self.cp.get_evaluator(evaluatorId=evaluator_id))
             info = EvaluatorInfo(
                 evaluator_id=evaluator_id,
                 level=resp.get("level"),
@@ -120,9 +125,25 @@ class AgentCoreEvaluator:
             )
         except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
             _, code, msg = classify_exception(exc)
-            info = EvaluatorInfo(evaluator_id, None, False, error=f"{code}: {msg}")
+            # Not cached: a later scenario retries the lookup.
+            return EvaluatorInfo(evaluator_id, None, False, error=f"{code}: {msg}")
         self._info[evaluator_id] = info
         return info
+
+    def _with_retries(self, what: str, fn):
+        """Call ``fn``, retrying throttling / internal errors with backoff."""
+        delay = 2.0
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                return fn()
+            except ClientError as exc:
+                if _client_error_code(exc) in _RETRYABLE_CODES and attempt < self.max_retries:
+                    logger.warning("%s: %s, retrying in %.0fs", what, _client_error_code(exc), delay)
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                raise
+        raise AssertionError("unreachable")
 
     # -- evaluation -----------------------------------------------------------
 
@@ -184,22 +205,11 @@ class AgentCoreEvaluator:
         return records
 
     def _call(self, evaluator_id: str, level: str, request: dict[str, Any]) -> list[EvalRecord]:
-        delay = 2.0
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                resp = self.dp.evaluate(evaluatorId=evaluator_id, **request)
-                break
-            except ClientError as exc:
-                if _client_error_code(exc) in _RETRYABLE_CODES and attempt < self.max_retries:
-                    logger.warning("%s: %s, retrying in %.0fs", evaluator_id, _client_error_code(exc), delay)
-                    time.sleep(delay)
-                    delay *= 2
-                    continue
-                status, code, msg = classify_exception(exc)
-                return [EvalRecord(evaluator_id, level, status, error_code=code, error_message=msg)]
-            except Exception as exc:  # noqa: BLE001
-                status, code, msg = classify_exception(exc)
-                return [EvalRecord(evaluator_id, level, status, error_code=code, error_message=msg)]
+        try:
+            resp = self._with_retries(evaluator_id, lambda: self.dp.evaluate(evaluatorId=evaluator_id, **request))
+        except Exception as exc:  # noqa: BLE001 - recorded with an explicit status
+            status, code, msg = classify_exception(exc)
+            return [EvalRecord(evaluator_id, level, status, error_code=code, error_message=msg)]
 
         results = resp.get("evaluationResults") or []
         if not results:

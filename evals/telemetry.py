@@ -235,6 +235,7 @@ def check_coverage(
     *,
     child_agents: Iterable[str] = (),
     child_services_seen: Iterable[str] | None = None,
+    child_lookup_error: str | None = None,
 ) -> CoverageReport:
     """Decide whether the captured telemetry is complete enough to evaluate.
 
@@ -261,7 +262,9 @@ def check_coverage(
         problems.append(f"spans span multiple session ids: {len(summary.session_ids)}")
     blocking = bool(problems)
 
-    if child_services_seen is not None:
+    if child_lookup_error:
+        problems.append(f"could not check child runtimes in the trace: {child_lookup_error}")
+    elif child_services_seen is not None:
         seen = set(child_services_seen)
         children = set(child_agents)
         delegated = [t.name for t in summary.tool_calls if t.name in children]

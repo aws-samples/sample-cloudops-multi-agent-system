@@ -52,13 +52,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _select(suite: Suite, ids: list[str]) -> list[Scenario]:
+def _select(suite: Suite, ids: list[str], dry_run: bool = False) -> list[Scenario]:
     if not ids:
         return list(suite.scenarios)
     known = {s.id for s in suite.scenarios}
     unknown = [i for i in ids if i not in known]
-    if unknown:
+    if unknown and not dry_run:
         raise SystemExit(f"Unknown scenario id(s): {unknown}")
+    if unknown:
+        # `make eval-dry-run` passes the same EVAL_ARGS to both suites.
+        print(f"(not in {suite.path.name}: {', '.join(unknown)})")
     return [s for s in suite.scenarios if s.id in ids]
 
 
@@ -135,25 +138,23 @@ def _run_live(scenarios, suite, args, ev, writer, hierarchy) -> None:
     if args.runtime_prefix:
         dep = live_harness.discover_deployment_from_agentcore(args.runtime_prefix, args.region, agents)
     else:
-        dep = live_harness.discover_deployment()
+        dep = live_harness.discover_deployment(args.region)
     logger.info("Live target: supervisor %s (endpoint %s), %d other runtime(s)",
                 dep.supervisor_runtime_id, dep.supervisor_endpoint, len(dep.child_runtime_ids))
-    token: str | None = None
-    token_error: str | None = None
     for sc in scenarios:
         entry = sc.entry_agent
         logger.info("[live] %s (entry: %s)", sc.id, entry)
         child_names = child_agents(hierarchy, root=entry)
         if entry == "supervisor":
-            if token is None and token_error is None:
-                try:
-                    token = live_harness.supervisor_token(dep)
-                except Exception as exc:  # noqa: BLE001 - skip supervisor scenarios cleanly
-                    token_error = f"supervisor auth unavailable: {exc}"
-                    logger.warning("  %s", token_error)
-            if token_error:
+            # Fetched per scenario: one scenario can take ~20 minutes, so a
+            # token from the start of a long run may have expired.
+            try:
+                token = live_harness.supervisor_token(dep)
+            except Exception as exc:  # noqa: BLE001 - skip supervisor scenarios cleanly
                 now = datetime.now(timezone.utc)
-                run = live_harness.LiveRun(session_id="", started_at=now, finished_at=now, error=token_error)
+                run = live_harness.LiveRun(session_id="", started_at=now, finished_at=now,
+                                           error=f"supervisor auth unavailable: {exc}")
+                logger.warning("  %s", run.error)
             else:
                 run = live_harness.invoke(dep, token, sc)
         elif entry not in dep.child_runtime_ids:
@@ -168,9 +169,10 @@ def _run_live(scenarios, suite, args, ev, writer, hierarchy) -> None:
             spans = live_harness.collect_session_spans(dep, run, max_wait=args.max_wait, agent=entry)
             spans = live_harness.collect_participant_content(dep, run, spans, entry, agents)
         summary = telemetry.summarize(spans)
-        raw_services = live_harness.child_services_in_traces(dep, summary.trace_ids, run)
+        raw_services, lookup_error = live_harness.child_services_in_traces(dep, summary.trace_ids, run)
         child_seen = live_harness.normalize_child_services(raw_services, child_names)
-        coverage = telemetry.check_coverage(summary, child_agents=child_names, child_services_seen=child_seen)
+        coverage = telemetry.check_coverage(summary, child_agents=child_names, child_services_seen=child_seen,
+                                            child_lookup_error=lookup_error)
         checks = [telemetry.route_check(summary, sc.expected_route, child_names)]
         evaluations = _evaluate_session(ev, sc, _evaluators_for(sc, suite, args.evaluator), spans,
                                         summary, coverage, run.session_id, run.error)
@@ -196,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     suite = load_suite(args.suite or default_suite_path(args.mode))
     if suite.mode != args.mode:
         raise SystemExit(f"Suite {suite.path} is a '{suite.mode}' suite, not '{args.mode}'")
-    scenarios = _select(suite, args.scenario)
+    scenarios = _select(suite, args.scenario, dry_run=args.dry_run)
     all_evaluators = list(dict.fromkeys(e for s in scenarios for e in _evaluators_for(s, suite, args.evaluator)))
 
     print(f"Suite {suite.path.name}: {len(scenarios)} scenario(s), evaluators: {', '.join(all_evaluators)}")

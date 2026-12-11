@@ -95,8 +95,8 @@ Infrastructure outcomes are never folded into scores:
 |---|---|
 | `SCORED` | Evaluator returned a value/label and explanation |
 | `NOT_APPLICABLE` | Nothing to score at that level (e.g. tool-call evaluator on a session with no delegation, trajectory evaluator with no expected route) |
-| `EVALUATOR_ERROR` | API error (`AccessDenied`, `Validation`, throttling after retries), inline `errorCode` in the result, unknown evaluator, or an empty result |
-| `SERVICE_UNAVAILABLE` | Endpoint/service not reachable or internal service error |
+| `EVALUATOR_ERROR` | API error (`AccessDenied`, `Validation`), inline `errorCode` in the result, unknown evaluator, or an empty result |
+| `SERVICE_UNAVAILABLE` | Endpoint/service not reachable, internal service error, or throttling that persisted through all retries |
 | `TELEMETRY_MISSING` | No usable spans, so the evaluator was **not called** |
 | `SKIPPED_EXECUTION_ERROR` | The agent invocation itself failed |
 

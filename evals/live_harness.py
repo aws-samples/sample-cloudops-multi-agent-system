@@ -109,11 +109,11 @@ class Deployment:
         return self.log_group(self.child_runtime_ids[agent], self.endpoint_for(agent))
 
 
-def discover_deployment() -> Deployment:
+def discover_deployment(region: str | None = None) -> Deployment:
     """Read the deployed stack's identifiers from Terraform outputs."""
     _load_env_file(REPO_ROOT / ".env")
     _load_env_file(REPO_ROOT / "scripts" / ".env")
-    region = os.environ.get("AWS_REGION", "us-east-1")
+    region = region or os.environ.get("AWS_REGION", "us-east-1")
     url = _tf_output("supervisor_url")
     if not url:
         raise RuntimeError("No deployed stack found: terraform output 'supervisor_url' is empty")
@@ -212,12 +212,23 @@ def discover_deployment_from_agentcore(
     )
 
 
+def _paged(call, key: str, **kwargs):
+    """Yield items across NextToken pages (Cognito list APIs)."""
+    token = None
+    while True:
+        resp = call(**kwargs, **({"NextToken": token} if token else {}))
+        yield from resp.get(key, [])
+        token = resp.get("NextToken")
+        if not token:
+            return
+
+
 def _cognito_client_id(cognito, runtime_prefix: str) -> str:
     pool_name = f"{runtime_prefix.replace('_', '-')}-user-pool"
-    pools = [p for p in cognito.list_user_pools(MaxResults=60).get("UserPools", []) if p["Name"] == pool_name]
+    pools = [p for p in _paged(cognito.list_user_pools, "UserPools", MaxResults=60) if p["Name"] == pool_name]
     if len(pools) != 1:
         raise RuntimeError(f"expected one Cognito pool named '{pool_name}', found {len(pools)}")
-    clients = cognito.list_user_pool_clients(UserPoolId=pools[0]["Id"], MaxResults=60).get("UserPoolClients", [])
+    clients = list(_paged(cognito.list_user_pool_clients, "UserPoolClients", UserPoolId=pools[0]["Id"], MaxResults=60))
     if len(clients) != 1:
         raise RuntimeError(f"expected one app client in '{pool_name}', found {len(clients)}")
     return clients[0]["ClientId"]
@@ -421,18 +432,8 @@ def collect_session_spans(dep: Deployment, run: LiveRun, max_wait: int = 600, po
 
 
 def agents_in_services(services: list[str], agent_names: list[str]) -> list[str]:
-    """Hierarchy agents whose runtime emitted spans, from raw service.name values.
-
-    Matches the full runtime-name token (``_<agent>_runtime``) so that e.g.
-    ``ops-excellence-agent`` is not confused with an agent whose name it
-    contains.
-    """
-    found = []
-    for name in agent_names:
-        token = f"_{name.replace('-', '_')}_runtime"
-        if any(token in s.lower().replace("-", "_") or s == name for s in services):
-            found.append(name)
-    return found
+    """Hierarchy agents whose runtime emitted spans, from raw service.name values."""
+    return normalize_child_services(services, agent_names)
 
 
 # Spans the Evaluate API maps to content records. Model-client ``chat`` spans
@@ -514,22 +515,27 @@ def _insights(logs, log_group: str, query: str, start: datetime, end: datetime, 
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         res = logs.get_query_results(queryId=qid)
-        if res["status"] in ("Complete", "Failed", "Cancelled", "Timeout"):
+        if res["status"] == "Complete":
             return [{f["field"]: f["value"] for f in row} for row in res.get("results", [])]
+        if res["status"] in ("Failed", "Cancelled", "Timeout"):
+            raise RuntimeError(f"Logs Insights query {res['status'].lower()}")
         time.sleep(2)
-    return []
+    raise TimeoutError(f"Logs Insights query did not complete within {wait}s")
 
 
-def child_services_in_traces(dep: Deployment, trace_ids: list[str], run: LiveRun) -> list[str]:
+def child_services_in_traces(dep: Deployment, trace_ids: list[str], run: LiveRun) -> tuple[list[str], str | None]:
     """service.name values seen in aws/spans for the supervisor's trace(s).
 
     If trace context propagates across ``InvokeAgentRuntime``, child runtime
     spans share the supervisor's trace id and show up here. If it does not,
     coverage is reported INCOMPLETE rather than silently evaluating only the
     supervisor.
+
+    Returns ``(services, error)``; ``error`` is set when the lookup itself
+    failed, so callers can tell "not in the trace" from "could not check".
     """
     if not trace_ids:
-        return []
+        return [], None
     import boto3
 
     logs = boto3.client("logs", region_name=dep.region)
@@ -545,18 +551,38 @@ def child_services_in_traces(dep: Deployment, trace_ids: list[str], run: LiveRun
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Child-trace lookup failed: %s", exc)
+        return [], f"{type(exc).__name__}: {exc}"
+    return [r.get("svc", "") for r in rows if r.get("svc")], None
+
+
+def _hierarchy_agent_names() -> list[str]:
+    path = REPO_ROOT / "src" / "agents" / "hierarchy.json"
+    try:
+        return list(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError):
         return []
-    return [r.get("svc", "") for r in rows if r.get("svc")]
+
+
+def service_agent(service: str, agent_names: list[str]) -> str | None:
+    """Hierarchy agent that emitted spans under ``service`` (or None).
+
+    Runtimes without OTEL_SERVICE_NAME report ``<prefix>_<agent>_runtime.<endpoint>``
+    (hyphens become underscores). Agent names can be suffixes of each other
+    (``governance-agent`` / ``tag-governance-agent``), so every candidate
+    from the full hierarchy is considered and the longest match wins.
+    """
+    name = service.lower().split(".", 1)[0].replace("-", "_")
+    candidates = list(dict.fromkeys([*agent_names, *_hierarchy_agent_names()]))
+    best = None
+    for agent in candidates:
+        a = agent.lower().replace("-", "_")
+        if name == a or name.endswith(f"_{a}_runtime") or name == f"{a}_runtime":
+            if best is None or len(a) > len(best.replace("-", "_")):
+                best = agent
+    return best
 
 
 def normalize_child_services(services: list[str], child_names: list[str]) -> list[str]:
-    """Map raw service.name values (which may carry runtime/endpoint suffixes)
-    back to hierarchy agent names."""
-    def norm(s: str) -> str:
-        return s.lower().replace("-", "_")
-
-    # Runtimes without OTEL_SERVICE_NAME report the runtime name
-    # (e.g. "cloudops_full_finops_agent_runtime.<endpoint>"), so compare
-    # with hyphens and underscores normalised.
-    normalized = [norm(s) for s in services]
-    return [name for name in child_names if any(norm(name) in s for s in normalized)]
+    """Map raw service.name values back to the given hierarchy agent names."""
+    found = {service_agent(s, child_names) for s in services}
+    return [name for name in child_names if name in found]
