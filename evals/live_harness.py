@@ -433,41 +433,71 @@ def agents_in_services(services: list[str], agent_names: list[str]) -> list[str]
     return found
 
 
-def collect_participant_content(dep: Deployment, run: LiveRun, docs: list[dict], entry: str,
-                                agent_names: list[str], collector_factory=None) -> list[dict]:
-    """Add content records from every other runtime that emitted spans in the session.
+# Spans the Evaluate API maps to content records. Model-client ``chat`` spans
+# without a record are normal (each turn also has a recorded ``chat`` span).
+_RECORDED_OPS = ("invoke_agent", "execute_tool")
 
-    The Evaluate API rejects a session (``LogEventMissingException``) when a
-    span has no matching content record, and each runtime writes its records
-    to its own log group. Spans already come from ``aws/spans``; only
-    content records (``body``) are taken from the extra log groups.
+
+def spans_missing_content(docs: list[dict]) -> list[str]:
+    """Ids of invoke_agent/execute_tool spans that have no content record yet."""
+    recorded = {d.get("spanId") for d in docs if "body" in d}
+    return [
+        d["spanId"] for d in docs
+        if "body" not in d and "spanId" in d
+        and (d.get("attributes") or {}).get("gen_ai.operation.name") in _RECORDED_OPS
+        and d["spanId"] not in recorded
+    ]
+
+
+def collect_participant_content(dep: Deployment, run: LiveRun, docs: list[dict], entry: str,
+                                agent_names: list[str], collector_factory=None, max_wait: int = 300,
+                                poll: int = 20, sleep=time.sleep) -> list[dict]:
+    """Add content records from every runtime that emitted spans in the session.
+
+    The Evaluate API rejects a session (``LogEventMissingException``) when an
+    agent or tool span has no matching content record, and each runtime
+    writes its records to its own log group, where they can land after the
+    spans. Spans already come from ``aws/spans``; only content records
+    (``body``) are taken from the log groups. Polls until every
+    invoke_agent/execute_tool span has a record or ``max_wait`` elapses (the
+    evaluator then reports what is still missing).
     """
     services = sorted({((d.get("resource") or {}).get("attributes") or {}).get("service.name", "")
                        for d in docs if "spanId" in d and "body" not in d} - {""})
-    others = [a for a in agents_in_services(services, agent_names)
-              if a != entry and a in dep.child_runtime_ids]
-    if not others:
-        return docs
+    participants = [a for a in agents_in_services(services, agent_names)
+                    if a == entry or a in dep.child_runtime_ids]
+    if entry not in participants:
+        participants.insert(0, entry)
     if collector_factory is None:
         from bedrock_agentcore.evaluation import CloudWatchAgentSpanCollector
 
         def collector_factory(log_group):
             return CloudWatchAgentSpanCollector(log_group_name=log_group, region=dep.region,
-                                                max_wait_seconds=60, poll_interval_seconds=10)
+                                                max_wait_seconds=10, poll_interval_seconds=5)
     seen = {json.dumps(d, sort_keys=True, default=str) for d in docs}
     merged = list(docs)
-    for agent in others:
-        extra = collector_factory(dep.log_group_for(agent)).collect(
-            session_id=run.session_id,
-            start_time=run.started_at - timedelta(minutes=1),
-            end_time=datetime.now(timezone.utc),
-        ) or []
-        for d in extra:
-            key = json.dumps(d, sort_keys=True, default=str)
-            if "body" in d and key not in seen:
-                seen.add(key)
-                merged.append(d)
-    logger.info("  added content records from %s (%d → %d items)", ", ".join(others), len(docs), len(merged))
+    deadline = time.monotonic() + max_wait
+    while True:
+        for agent in participants:
+            if agent != "supervisor" and agent not in dep.child_runtime_ids:
+                continue
+            extra = collector_factory(dep.log_group_for(agent)).collect(
+                session_id=run.session_id,
+                start_time=run.started_at - timedelta(minutes=1),
+                end_time=datetime.now(timezone.utc),
+            ) or []
+            for d in extra:
+                key = json.dumps(d, sort_keys=True, default=str)
+                if "body" in d and key not in seen:
+                    seen.add(key)
+                    merged.append(d)
+        missing = spans_missing_content(merged)
+        if not missing or time.monotonic() >= deadline:
+            break
+        logger.info("  %d span(s) still without content records; waiting…", len(missing))
+        sleep(poll)
+    logger.info("  content records from %s (%d → %d items, %d span(s) unmatched)",
+                ", ".join(participants), len(docs), len(merged), len(spans_missing_content(merged)))
     return merged
 
 

@@ -573,11 +573,16 @@ def test_agents_in_services_uses_runtime_token():
         "finops-agent", "cost-operations-agent"]
 
 
-def test_collect_participant_content_merges_child_records_only():
-    dep = live_harness.Deployment(**{**_dep().__dict__, "child_runtime_ids": {"finops-agent": "fin-1", "cost-operations-agent": "co-1"},
+def _two_runtime_dep():
+    return live_harness.Deployment(**{**_dep().__dict__,
+                                     "child_runtime_ids": {"finops-agent": "fin-1", "cost-operations-agent": "co-1"},
                                      "child_endpoints": {"finops-agent": "fin_ep", "cost-operations-agent": "co_ep"}})
+
+
+def test_collect_participant_content_merges_records_from_all_runtimes():
     docs = [_span("1", "invoke_agent", service="p_finops_agent_runtime.ep"),
-            _span("2", "invoke_agent", service="p_cost_operations_agent_runtime.ep"), _content("t1")]
+            _span("2", "invoke_agent", service="p_cost_operations_agent_runtime.ep"),
+            {"traceId": "t1", "spanId": "1", "body": {"input": {}}}]
     child_record = {"traceId": "t1", "spanId": "2", "body": {"input": {"messages": []}}}
     groups = []
 
@@ -585,7 +590,22 @@ def test_collect_participant_content_merges_child_records_only():
         groups.append(log_group)
         return FakeCollector([[docs[1], child_record, docs[2]]])
 
-    out = live_harness.collect_participant_content(dep, _live_run(), docs, "finops-agent",
-                                                   ["finops-agent", "cost-operations-agent"], collector_factory=factory)
-    assert groups == ["/aws/bedrock-agentcore/runtimes/co-1-co_ep"]
+    out = live_harness.collect_participant_content(_two_runtime_dep(), _live_run(), docs, "finops-agent",
+                                                   ["finops-agent", "cost-operations-agent"],
+                                                   collector_factory=factory, sleep=lambda s: None)
+    assert groups == ["/aws/bedrock-agentcore/runtimes/fin-1-fin_ep", "/aws/bedrock-agentcore/runtimes/co-1-co_ep"]
     assert out == docs + [child_record]
+    assert live_harness.spans_missing_content(out) == []
+
+
+def test_collect_participant_content_waits_for_late_records():
+    docs = [_span("1", "invoke_agent", service="p_finops_agent_runtime.ep"),
+            _span("2", "chat", service="p_finops_agent_runtime.ep")]
+    late = {"traceId": "t1", "spanId": "1", "body": {}}
+    col = FakeCollector([[], [late]])
+    out = live_harness.collect_participant_content(_two_runtime_dep(), _live_run(), docs, "finops-agent",
+                                                   ["finops-agent"], collector_factory=lambda g: col,
+                                                   max_wait=600, sleep=lambda s: None)
+    assert col.calls == 2 and late in out
+    # chat spans without records do not block
+    assert live_harness.spans_missing_content(out) == []
